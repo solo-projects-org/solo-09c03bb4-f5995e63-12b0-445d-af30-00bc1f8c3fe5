@@ -101,19 +101,4 @@ document.addEventListener("DOMContentLoaded", () => {
     const preset = PRESET_DATA[new URLSearchParams(location.search).get("preset")];
     if (preset) loadPreset(preset);
   }
-
-  // 下载表单：克隆规则表单的全部字段与目标选择，服务端会重新求解并复核闸门
-  const downloadForm = document.getElementById("download-form");
-  if (downloadForm) {
-    downloadForm.addEventListener("submit", () => {
-      const data = new FormData(document.getElementById("rule-form"));
-      for (const [key, value] of data.entries()) {
-        const hidden = document.createElement("input");
-        hidden.type = "hidden";
-        hidden.name = key;
-        hidden.value = value;
-        downloadForm.appendChild(hidden);
-      }
-    });
-  }
 });

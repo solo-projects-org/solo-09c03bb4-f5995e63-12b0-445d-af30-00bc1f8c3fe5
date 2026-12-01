@@ -12,6 +12,13 @@
   <p class="sub">录入旧版 / 新版两版规则并选择一条新规则，系统寻找能<strong>单独</strong>触发它的单行磅单（单位：千克，整数，0~100000，毛重 ≥ 皮重）。</p>
 </header>
 
+{% if download_error %}
+<section class="banner error">
+  <strong>不能下载：</strong> {{ download_error }}
+  <p class="hint">该结果页展示的样单未通过复核，文件未下发。若规则已改动，请重新求解后再下载。</p>
+</section>
+{% endif %}
+
 {% if errors %}
 <section class="banner error">
   <strong>输入有误：</strong>
@@ -88,6 +95,11 @@
   {% if download_allowed %}
   <p>闸门条件满足（旧版全过，新版仅目标规则退回），可下载该样单 CSV：</p>
   <form method="post" action="/download" id="download-form">
+    {# 下载凭证：只携带本结果页当次试跑的规则、目标、样单与分支快照，
+       不与上方可编辑的规则表单联动，因此之后改填规则、别的标签页求解、
+       甚至服务重启，下载的仍是本页展示的这一份 CSV。 #}
+    <input type="hidden" name="snapshot" value="{{ snapshot }}">
+    <input type="hidden" name="snapshot_digest" value="{{ snapshot_digest }}">
     <button class="btn primary" type="submit">下载样单 CSV</button>
   </form>
   {% else %}

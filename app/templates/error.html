@@ -1,0 +1,18 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>下载复核失败 · 磅单入仓校验</title>
+  <link rel="stylesheet" href="{{ url_for('static', filename='style.css') }}">
+</head>
+<body>
+<header>
+  <h1>磅单入仓校验 · 新规则触发样单求解</h1>
+</header>
+<section class="banner error">
+  <strong>不能下载：</strong> {{ message }}
+</section>
+<p><a class="btn" href="/">返回规则录入页重新求解</a></p>
+</body>
+</html>

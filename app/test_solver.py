@@ -3,7 +3,9 @@
 运行：python -m unittest -v
 """
 
+import html
 import random
+import re
 import unittest
 
 from solver import (
@@ -255,37 +257,157 @@ class WebRouteTests(unittest.TestCase):
         app.testing = True
         self.client = app.test_client()
 
+    def _solve(self, data):
+        return self.client.post("/solve", data=data)
+
+    def _result_page_snapshot(self, preset_key):
+        """返回 (结果页 HTML, 下载表单的 (snapshot, digest) 字段值)。"""
+        resp = self._solve(_form_payload(preset_key))
+        body = resp.get_data(as_text=True)
+        snap = re.search(
+            r'<input type="hidden" name="snapshot" value="([^"]*)">', body)
+        digest = re.search(
+            r'<input type="hidden" name="snapshot_digest" value="([^"]*)">', body)
+        self.assertIsNotNone(snap, "结果页应内嵌快照")
+        self.assertIsNotNone(digest, "结果页应内嵌快照摘要")
+        return body, (html.unescape(snap.group(1)), html.unescape(digest.group(1)))
+
+    def _download(self, snapshot):
+        return self.client.post("/download", data={
+            "snapshot": snapshot[0], "snapshot_digest": snapshot[1],
+        })
+
+    def _page_csv(self, body):
+        m = re.search(r'<pre class="csv">(.*?)</pre>', body, re.S)
+        self.assertIsNotNone(m)
+        return html.unescape(m.group(1))
+
     def test_index_renders(self):
         resp = self.client.get("/")
         self.assertEqual(resp.status_code, 200)
         self.assertIn("新规则触发样单求解", resp.get_data(as_text=True))
 
     def test_solvable_flow_and_download_gate(self):
-        data = _form_payload("solvable")
-        resp = self.client.post("/solve", data=data)
-        self.assertEqual(resp.status_code, 200)
-        body = resp.get_data(as_text=True)
+        body, snapshot = self._result_page_snapshot("solvable")
+        self.assertEqual(self._solve(_form_payload("solvable")).status_code, 200)
         self.assertIn("有解", body)
         self.assertIn("下载样单 CSV", body)
 
-        dl = self.client.post("/download", data=data)
+        dl = self._download(snapshot)
         self.assertEqual(dl.status_code, 200)
         self.assertIn("text/csv", dl.headers["Content-Type"])
+        self.assertIn("attachment", dl.headers["Content-Disposition"])
+        # 下载内容必须与结果页展示的那份 CSV 逐字一致
+        self.assertEqual(dl.get_data(as_text=True), self._page_csv(body))
         lines = dl.get_data(as_text=True).strip().split("\n")
         self.assertEqual(len(lines), 2)
 
+    def test_download_ignores_edited_rule_form(self):
+        """改填规则但不重新求解时，仍只下载原结果页展示的那份 CSV。"""
+        body, snapshot = self._result_page_snapshot("solvable")
+        edited = dict(_form_payload("solvable"))
+        edited["old_0_high"] = "1000"          # 表单已改，但未重新求解
+        edited["new_2_max_diff"] = "0"
+        edited["target_id"] = "N1"
+        resp = self.client.post("/download", data={
+            "snapshot": snapshot[0], "snapshot_digest": snapshot[1],
+            **edited,
+        })
+        self.assertEqual(resp.status_code, 200)
+        self.assertEqual(resp.get_data(as_text=True), self._page_csv(body))
+
+    def test_each_result_page_downloads_its_own_csv(self):
+        """两个结果页（含其他标签页）各自下载自己展示的那份 CSV。"""
+        body_a, snap_a = self._result_page_snapshot("solvable")
+        body_b, snap_b = self._result_page_snapshot("solvable")
+
+        # 换一组仍可求解的规则，生成与 A 不同的样单
+        other = _form_payload("solvable")
+        other["old_0_low"] = "4000"
+        other["old_0_high"] = "100000"
+        other["old_1_high"] = "100000"
+        other["new_0_low"] = "0"
+        resp_other = self._solve(other)
+        self.assertEqual(resp_other.status_code, 200)
+        body_c = resp_other.get_data(as_text=True)
+        snap_c = (
+            html.unescape(re.search(
+                r'<input type="hidden" name="snapshot" value="([^"]*)">',
+                body_c).group(1)),
+            html.unescape(re.search(
+                r'<input type="hidden" name="snapshot_digest" value="([^"]*)">',
+                body_c).group(1)),
+        )
+        csv_c = self._page_csv(body_c)
+        self.assertNotEqual(csv_c, self._page_csv(body_a))
+
+        for body, snapshot in ((body_a, snap_a), (body_b, snap_b),
+                               (body_c, snap_c)):
+            dl = self._download(snapshot)
+            self.assertEqual(dl.status_code, 200)
+            self.assertEqual(dl.get_data(as_text=True), self._page_csv(body))
+
+        # A 的快照在 C 求解之后依旧只给 A 的样单
+        self.assertEqual(self._download(snap_a).get_data(as_text=True),
+                         self._page_csv(body_a))
+
+    def test_tampered_snapshot_is_rejected_in_place(self):
+        body, snapshot = self._result_page_snapshot("solvable")
+        raw, digest = snapshot
+        bad = raw.replace('"gross":1000', '"gross":9999')
+        self.assertNotEqual(bad, raw)
+        resp = self.client.post("/download", data={
+            "snapshot": bad, "snapshot_digest": digest})
+        self.assertEqual(resp.status_code, 400)
+        text = resp.get_data(as_text=True)
+        self.assertIn("快照校验失败", text)
+        self.assertIn("不能下载", text)
+        self.assertNotIn("gross_kg,tare_kg,declared_net_kg", text)
+
+    def test_missing_or_legacy_rule_form_download_is_rejected(self):
+        """未携带快照的旧式请求（含页面被清空后的空表单）被拒绝且指明原因。"""
+        resp = self.client.post("/download", data=_form_payload("solvable"))
+        self.assertEqual(resp.status_code, 400)
+        self.assertIn("缺少结果页快照", resp.get_data(as_text=True))
+        empty = self.client.post("/download", data={})
+        self.assertEqual(empty.status_code, 400)
+
+    def test_gate_failure_reports_reason_on_result_page(self):
+        """快照本身可解析但样单不满足闸门时，在原结果页说明原因且不下发文件。"""
+        from app import _sign, _snapshot_payload
+        from solver import _branches_of
+        p = PRESETS["solvable"]
+        old = [Rule(f"O{i+1}", **r) for i, r in enumerate(p["old"])]
+        new = [Rule(f"N{i+1}", **r) for i, r in enumerate(p["new"])]
+        target = new[p["target"] - 1]
+        # 一张违反旧版毛重下限、但仍会退回目标规则的样单
+        bad_ticket = Ticket(gross=500, tare=400, declared_net=301)
+        payload = _snapshot_payload(old, new, target.rid, bad_ticket,
+                                    _branches_of(target)[0])
+        resp = self.client.post("/download", data={
+            "snapshot": payload, "snapshot_digest": _sign(payload)})
+        self.assertEqual(resp.status_code, 409)
+        body = resp.get_data(as_text=True)
+        self.assertIn("复核失败", body)
+        self.assertIn("旧版规则 O1 未通过", body)
+        # 原结果页仍在：展示该样单与试跑结果，但下载按钮被闸门关闭
+        self.assertIn("旧版校验结果", body)
+        self.assertIn("500,400,301", body)
+        self.assertNotIn("download-form", body)
+
     def test_unsolvable_flow_blocks_download(self):
         data = _form_payload("unsolvable")
-        resp = self.client.post("/solve", data=data)
+        resp = self._solve(data)
         body = resp.get_data(as_text=True)
         self.assertEqual(resp.status_code, 200)
         self.assertIn("无解", body)
         self.assertIn("O1", body)
         self.assertIn("N1", body)
         self.assertNotIn("下载样单 CSV", body)
+        self.assertNotIn('name="snapshot"', body)
 
         dl = self.client.post("/download", data=data)
-        self.assertEqual(dl.status_code, 409)
+        self.assertEqual(dl.status_code, 400)
 
     def test_invalid_input_rejected(self):
         resp = self.client.post("/solve", data={
